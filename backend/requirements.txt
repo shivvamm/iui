@@ -5,3 +5,14 @@ python-multipart==0.0.20
 pydantic==2.10.4
 python-dotenv==1.0.1
 Pillow==11.0.0
+torch
+torchvision
+easyocr
+ultralytics==8.3.70
+transformers
+supervision==0.18.0
+opencv-python-headless
+accelerate
+timm
+einops==0.8.0
+numpy

@@ -56,10 +56,25 @@ function App() {
     }
   }, [])
 
-  // Save messages to localStorage
+  // Save messages to localStorage (without large image data to avoid quota issues)
   useEffect(() => {
     if (messages.length > 0) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(messages))
+      try {
+        // Strip out large image data before saving
+        const messagesToSave = messages.map(msg => ({
+          ...msg,
+          imageData: undefined, // Don't save uploaded images
+          result: msg.result ? {
+            ...msg.result,
+            annotated_image: undefined // Don't save annotated images
+          } : undefined
+        }))
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(messagesToSave))
+      } catch (e) {
+        console.warn('Failed to save to localStorage:', e)
+        // Clear storage if quota exceeded
+        localStorage.removeItem(STORAGE_KEY)
+      }
     }
   }, [messages])
 

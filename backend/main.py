@@ -1,24 +1,31 @@
+import os
+import sys
+import io
+import base64
+import json
+from typing import Optional, List
+from io import BytesIO
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional
 from dotenv import load_dotenv
 from openai import OpenAI
 from PIL import Image, ImageDraw, ImageFont
-from io import BytesIO
-import base64
-import json
-import os
+import torch
+import numpy as np
+import cv2
+import easyocr
 
 # Load .env file
 load_dotenv()
 
-app = FastAPI(title="UI Component Detector")
+app = FastAPI(title="UI Component Detector with OmniParser")
 
 # CORS for frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["http://localhost:5173", "http://localhost:5174", "http://127.0.0.1:5173", "http://127.0.0.1:5174"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -47,255 +54,402 @@ class DetectionResult(BaseModel):
 class DetectRequest(BaseModel):
     image: str
 
-# OpenAI client
+# OpenAI client for semantic enrichment
 client = OpenAI()
 
-# Color palette for different component types
-COLORS = {
-    "button": "#FF6B6B",
-    "card": "#4ECDC4",
-    "input": "#45B7D1",
-    "navbar": "#96CEB4",
-    "sidebar": "#FFEAA7",
-    "icon": "#DDA0DD",
-    "badge": "#FF8C00",
-    "text-block": "#98D8C8",
-    "image": "#F7DC6F",
-    "modal": "#BB8FCE",
-    "dropdown": "#85C1E9",
-    "checkbox": "#F8B500",
-    "radio": "#00CED1",
-    "slider": "#FF69B4",
-    "switch": "#32CD32",
-    "tab": "#FF7F50",
-    "header": "#6495ED",
-    "footer": "#20B2AA",
-    "menu": "#FFB6C1",
-    "search-bar": "#87CEEB",
-    "logo": "#FFA07A",
-    "link": "#00BFFF",
-    "container": "#D3D3D3",
-    "form": "#E6E6FA",
-    "table": "#B0C4DE",
+# OmniParser components (loaded lazily)
+omniparser_components = {
+    "yolo_model": None,
+    "caption_model": None,
+    "caption_processor": None,
+    "ocr_reader": None,
+    "device": None
 }
 
-DEFAULT_COLOR = "#FF6B6B"
+OMNIPARSER_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "OmniParser")
 
-def get_color(component_type: str) -> str:
-    """Get color for a component type."""
-    return COLORS.get(component_type.lower(), DEFAULT_COLOR)
+def load_omniparser_models():
+    """Load OmniParser models lazily."""
+    if omniparser_components["yolo_model"] is None:
+        print("Loading OmniParser models...")
 
-def hex_to_rgba(hex_color: str, alpha: int = 255) -> tuple:
-    """Convert hex color to RGBA tuple."""
-    hex_color = hex_color.lstrip('#')
-    r, g, b = tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
-    return (r, g, b, alpha)
+        # Determine device
+        if torch.cuda.is_available():
+            device = 'cuda'
+        elif torch.backends.mps.is_available():
+            device = 'mps'
+        else:
+            device = 'cpu'
 
-def draw_bounding_boxes(image_data: str, elements: list[UIElement]) -> str:
-    """Draw bounding boxes on image and return as base64."""
+        omniparser_components["device"] = device
+        print(f"Using device: {device}")
 
-    # Decode base64 image
-    if image_data.startswith("data:"):
-        header, base64_data = image_data.split(",", 1)
+        # Paths to model weights
+        weights_dir = os.path.join(OMNIPARSER_PATH, "weights")
+        som_model_path = os.path.join(weights_dir, "icon_detect", "model.pt")
+        caption_model_path = os.path.join(weights_dir, "icon_caption_florence")
+
+        # Load YOLO model
+        from ultralytics import YOLO
+        omniparser_components["yolo_model"] = YOLO(som_model_path)
+        print("YOLO model loaded!")
+
+        # Load Florence-2 for captioning
+        from transformers import AutoProcessor, AutoModelForCausalLM
+        omniparser_components["caption_processor"] = AutoProcessor.from_pretrained(
+            "microsoft/Florence-2-base", trust_remote_code=True
+        )
+        if device == 'cpu':
+            omniparser_components["caption_model"] = AutoModelForCausalLM.from_pretrained(
+                caption_model_path,
+                torch_dtype=torch.float32,
+                trust_remote_code=True,
+                attn_implementation="eager"
+            )
+        else:
+            omniparser_components["caption_model"] = AutoModelForCausalLM.from_pretrained(
+                caption_model_path,
+                torch_dtype=torch.float16,
+                trust_remote_code=True,
+                attn_implementation="eager"
+            ).to(device)
+        print("Florence-2 caption model loaded!")
+
+        # Initialize EasyOCR
+        omniparser_components["ocr_reader"] = easyocr.Reader(['en'])
+        print("EasyOCR reader loaded!")
+
+        print("All OmniParser models loaded successfully!")
+
+    return omniparser_components
+
+def get_region_from_coords(x: float, y: float, width: float, height: float) -> str:
+    """Determine the region based on normalized coordinates."""
+    center_x = x + width / 2
+    center_y = y + height / 2
+
+    if center_x < 0.33:
+        h_pos = "left"
+    elif center_x < 0.66:
+        h_pos = "center"
     else:
-        base64_data = image_data
-        header = "data:image/png;base64"
+        h_pos = "right"
 
-    image_bytes = base64.b64decode(base64_data)
-    image = Image.open(BytesIO(image_bytes)).convert("RGBA")
+    if center_y < 0.33:
+        v_pos = "top"
+    elif center_y < 0.66:
+        v_pos = "middle"
+    else:
+        v_pos = "bottom"
 
-    # Create overlay for semi-transparent boxes
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    if v_pos == "middle" and h_pos == "center":
+        return "center"
+    elif v_pos == "middle":
+        return f"middle-{h_pos}"
+    else:
+        return f"{v_pos}-{h_pos}"
 
-    # Get image dimensions
-    img_width, img_height = image.size
+def run_ocr(image: Image.Image, reader) -> tuple:
+    """Run OCR on the image using EasyOCR."""
+    image_np = np.array(image.convert('RGB'))
+    results = reader.readtext(image_np, text_threshold=0.8)
 
-    # Try to load a font, fall back to default if not available
+    texts = []
+    bboxes = []
+    for result in results:
+        box, text, conf = result
+        # Convert to xyxy format
+        x1, y1 = int(box[0][0]), int(box[0][1])
+        x2, y2 = int(box[2][0]), int(box[2][1])
+        bboxes.append([x1, y1, x2, y2])
+        texts.append(text)
+
+    return texts, bboxes
+
+def run_yolo_detection(image: Image.Image, model, threshold: float = 0.03) -> tuple:
+    """Run YOLO detection on the image."""
+    results = model.predict(source=image, conf=threshold, iou=0.1)
+
+    boxes = results[0].boxes.xyxy.cpu().numpy()
+    confidences = results[0].boxes.conf.cpu().numpy()
+
+    return boxes, confidences
+
+def caption_icons(image: Image.Image, boxes: np.ndarray, model, processor, device: str, batch_size: int = 32) -> list:
+    """Generate captions for detected icons using Florence-2."""
+    image_np = np.array(image.convert('RGB'))
+    h, w = image_np.shape[:2]
+
+    captions = []
+    cropped_images = []
+
+    for box in boxes:
+        x1, y1, x2, y2 = map(int, box)
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+
+        if x2 > x1 and y2 > y1:
+            cropped = image_np[y1:y2, x1:x2]
+            cropped = cv2.resize(cropped, (64, 64))
+            cropped_images.append(Image.fromarray(cropped))
+
+    if not cropped_images:
+        return []
+
+    # Process one image at a time to avoid batch issues with Florence-2
+    prompt = "<CAPTION>"
+
+    for cropped_img in cropped_images:
+        try:
+            inputs = processor(
+                images=cropped_img,
+                text=prompt,
+                return_tensors="pt"
+            )
+
+            # Move to device
+            if device != 'cpu':
+                inputs = {k: v.to(device) if hasattr(v, 'to') else v for k, v in inputs.items()}
+                if 'pixel_values' in inputs:
+                    inputs['pixel_values'] = inputs['pixel_values'].to(torch.float16)
+
+            with torch.no_grad():
+                generated_ids = model.generate(
+                    input_ids=inputs["input_ids"],
+                    pixel_values=inputs["pixel_values"],
+                    max_new_tokens=20,
+                    num_beams=1
+                )
+
+            caption = processor.batch_decode(generated_ids, skip_special_tokens=True)[0]
+            captions.append(caption.strip())
+        except Exception as e:
+            print(f"Caption error: {e}")
+            captions.append("icon")
+
+    return captions
+
+def draw_annotated_image(image: Image.Image, elements: list) -> str:
+    """Draw bounding boxes with labels on the image."""
+    image = image.convert('RGB')
+    draw = ImageDraw.Draw(image)
+    w, h = image.size
+
+    # Try to load a font
     try:
-        font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 14)
+        font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", max(12, int(h/40)))
     except:
         font = ImageFont.load_default()
 
-    # Draw each bounding box
-    for i, element in enumerate(elements):
-        if element.bounds is None:
-            continue
+    colors = [
+        (255, 107, 107), (78, 205, 196), (69, 183, 209),
+        (150, 206, 180), (255, 234, 167), (221, 160, 221),
+        (255, 140, 0), (152, 216, 200), (247, 220, 111)
+    ]
 
-        bounds = element.bounds
-        color = get_color(element.type)
-        rgba_fill = hex_to_rgba(color, 40)  # Semi-transparent fill
-        rgba_outline = hex_to_rgba(color, 255)  # Solid outline
+    for i, el in enumerate(elements):
+        color = colors[i % len(colors)]
+        bbox = el.get("bbox", [0, 0, 0, 0])
 
-        # Convert normalized coordinates to pixels
-        x1 = int(bounds.x * img_width)
-        y1 = int(bounds.y * img_height)
-        x2 = int((bounds.x + bounds.width) * img_width)
-        y2 = int((bounds.y + bounds.height) * img_height)
+        # Convert normalized to pixel coordinates
+        x1 = int(bbox[0] * w)
+        y1 = int(bbox[1] * h)
+        x2 = int(bbox[2] * w)
+        y2 = int(bbox[3] * h)
 
-        # Clamp to image bounds
-        x1 = max(0, min(x1, img_width - 1))
-        y1 = max(0, min(y1, img_height - 1))
-        x2 = max(0, min(x2, img_width))
-        y2 = max(0, min(y2, img_height))
+        # Draw rectangle
+        draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
 
-        # Draw semi-transparent rectangle
-        draw.rectangle([x1, y1, x2, y2], fill=rgba_fill, outline=rgba_outline, width=2)
+        # Draw label
+        label = f"{i}: {el.get('type', 'elem')}"
+        bbox_text = draw.textbbox((x1, y1-15), label, font=font)
+        draw.rectangle([bbox_text[0]-2, bbox_text[1]-2, bbox_text[2]+2, bbox_text[3]+2], fill=color)
+        draw.text((x1, y1-15), label, fill=(255, 255, 255), font=font)
 
-        # Draw label background and text
-        label = f"{element.type} ({element.confidence:.0%})"
-        bbox = draw.textbbox((x1, y1), label, font=font)
-        label_width = bbox[2] - bbox[0]
-        label_height = bbox[3] - bbox[1]
-
-        # Position label above the box if possible
-        label_y = y1 - label_height - 4
-        if label_y < 0:
-            label_y = y1 + 2
-
-        # Draw label background
-        draw.rectangle(
-            [x1, label_y, x1 + label_width + 6, label_y + label_height + 4],
-            fill=hex_to_rgba(color, 220)
-        )
-
-        # Draw label text
-        draw.text((x1 + 3, label_y + 2), label, fill=(255, 255, 255, 255), font=font)
-
-    # Composite overlay onto original image
-    result = Image.alpha_composite(image, overlay)
-
-    # Convert back to RGB for JPEG compatibility
-    result_rgb = result.convert("RGB")
-
-    # Encode to base64
+    # Convert to base64
     buffer = BytesIO()
-    result_rgb.save(buffer, format="PNG")
-    encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+    image.save(buffer, format='PNG')
+    return f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode()}"
 
-    return f"data:image/png;base64,{encoded}"
+def parse_with_omniparser(image_base64: str) -> tuple:
+    """Parse image using OmniParser components."""
+    components = load_omniparser_models()
 
-# JSON Schema for structured output
-OUTPUT_SCHEMA = {
-    "name": "ui_detection",
-    "strict": True,
-    "schema": {
-        "type": "object",
-        "properties": {
-            "elements": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "type": {"type": "string"},
-                        "description": {"type": "string"},
-                        "confidence": {"type": "number"},
-                        "region": {"type": "string"},
-                        "bounds": {
-                            "type": "object",
-                            "properties": {
-                                "x": {"type": "number"},
-                                "y": {"type": "number"},
-                                "width": {"type": "number"},
-                                "height": {"type": "number"}
-                            },
-                            "required": ["x", "y", "width", "height"],
-                            "additionalProperties": False
-                        }
-                    },
-                    "required": ["type", "description", "confidence", "region", "bounds"],
-                    "additionalProperties": False
-                }
-            },
-            "summary": {"type": "string"}
-        },
-        "required": ["elements", "summary"],
-        "additionalProperties": False
-    }
-}
+    # Decode base64 image
+    if image_base64.startswith("data:"):
+        _, base64_data = image_base64.split(",", 1)
+    else:
+        base64_data = image_base64
 
-SYSTEM_PROMPT = """You are an expert UI/UX analyst. Analyze the screenshot and identify ALL UI components.
+    image_bytes = base64.b64decode(base64_data)
+    image = Image.open(BytesIO(image_bytes)).convert("RGB")
+    w, h = image.size
 
-For each component, provide:
-1. type: The component type (button, card, input, navbar, sidebar, icon, badge, text-block, image, modal, dropdown, checkbox, radio, slider, switch, tab, accordion, breadcrumb, pagination, avatar, tooltip, alert, progress-bar, table, form, header, footer, menu, search-bar, logo, link, divider, container, grid, list)
+    print(f"Image size: {w}x{h}")
 
-2. description: A brief description of the component's appearance and purpose
+    # Run OCR
+    print("Running OCR...")
+    ocr_texts, ocr_bboxes = run_ocr(image, components["ocr_reader"])
+    print(f"OCR found {len(ocr_texts)} text regions")
 
-3. confidence: Your confidence score from 0.0 to 1.0
+    # Run YOLO detection
+    print("Running YOLO detection...")
+    yolo_boxes, yolo_confs = run_yolo_detection(image, components["yolo_model"])
+    print(f"YOLO found {len(yolo_boxes)} icons")
 
-4. region: The approximate region (top-left, top-center, top-right, middle-left, center, middle-right, bottom-left, bottom-center, bottom-right)
+    # Combine results
+    parsed_elements = []
 
-5. bounds: Normalized coordinates (0-1 range):
-   - x: left edge position (0=left, 1=right)
-   - y: top edge position (0=top, 1=bottom)
-   - width: component width as fraction of image width
-   - height: component height as fraction of image height
+    # Add OCR text elements
+    for i, (text, bbox) in enumerate(zip(ocr_texts, ocr_bboxes)):
+        x1, y1, x2, y2 = bbox
+        parsed_elements.append({
+            "type": "text",
+            "content": text,
+            "bbox": [float(x1/w), float(y1/h), float(x2/w), float(y2/h)],  # Normalized
+            "confidence": 0.9
+        })
 
-Be thorough - identify ALL visible components including nested ones.
-Provide a summary of the overall UI structure."""
+    # Generate captions for icons (skip caption generation due to model issues, use GPT-4o instead)
+    print("Adding icon elements...")
+    if len(yolo_boxes) > 0:
+        for i, (box, conf) in enumerate(zip(yolo_boxes, yolo_confs)):
+            x1, y1, x2, y2 = box
+            parsed_elements.append({
+                "type": "icon",
+                "content": "UI element",
+                "bbox": [float(x1/w), float(y1/h), float(x2/w), float(y2/h)],  # Normalized
+                "confidence": float(conf)
+            })
 
-@app.post("/detect", response_model=DetectionResult)
-async def detect_ui_elements(request: DetectRequest):
+    # Draw annotated image
+    annotated_image = draw_annotated_image(image, parsed_elements)
+
+    return annotated_image, parsed_elements
+
+def enrich_with_gpt4(elements_data: list, image_base64: str) -> tuple:
+    """Use GPT-4o to semantically categorize and describe the detected elements."""
+
+    elements_summary = json.dumps([{
+        "id": i,
+        "type": el.get("type", "unknown"),
+        "content": el.get("content", ""),
+        "bbox": el.get("bbox", [])
+    } for i, el in enumerate(elements_data)], indent=2)
+
+    prompt = f"""Analyze this UI screenshot. I have detected the following elements with their bounding boxes:
+
+{elements_summary}
+
+For each detected element, provide:
+1. A more specific UI type (button, input, card, navbar, sidebar, icon, badge, text-block, image, modal, dropdown, checkbox, radio, slider, switch, tab, header, footer, menu, search-bar, logo, link, container, form, table, etc.)
+2. A brief description of what the element is/does
+3. Your confidence (0.0-1.0) that this classification is correct
+
+Also provide a brief summary of the overall UI structure.
+
+Return JSON with this exact structure:
+{{
+    "enriched_elements": [
+        {{
+            "id": 0,
+            "type": "button",
+            "description": "Primary action button",
+            "confidence": 0.95
+        }}
+    ],
+    "summary": "A form interface with input fields and action buttons"
+}}"""
+
     try:
-        # Get image data (already includes data:image/xxx;base64, prefix from frontend)
-        image_data = request.image
-
-        # Call OpenAI GPT-4o with vision and structured output
         response = client.chat.completions.create(
             model="gpt-4o",
             messages=[
                 {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT
-                },
-                {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "text",
-                            "text": "Analyze this UI screenshot and identify all UI components."
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": image_data
-                            }
-                        }
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": image_base64}}
                     ]
                 }
             ],
-            response_format={
-                "type": "json_schema",
-                "json_schema": OUTPUT_SCHEMA
-            },
+            response_format={"type": "json_object"},
             max_tokens=4096
         )
 
-        # Parse the JSON response
-        result_json = json.loads(response.choices[0].message.content)
+        result = json.loads(response.choices[0].message.content)
+        return result.get("enriched_elements", []), result.get("summary", "UI screenshot analyzed")
+    except Exception as e:
+        print(f"GPT-4o enrichment error: {e}")
+        return [], "UI elements detected by OmniParser"
 
-        # Create list of UIElement objects
-        elements = [UIElement(**el) for el in result_json["elements"]]
+@app.post("/detect", response_model=DetectionResult)
+async def detect_ui_elements(request: DetectRequest):
+    try:
+        image_data = request.image
 
-        # Draw bounding boxes on the image
-        annotated_image = draw_bounding_boxes(image_data, elements)
+        # Parse with OmniParser
+        print("Running OmniParser detection...")
+        annotated_img, parsed_elements = parse_with_omniparser(image_data)
+        print(f"Detected {len(parsed_elements)} elements")
+
+        # Enrich with GPT-4o
+        print("Enriching with GPT-4o...")
+        enriched_elements, summary = enrich_with_gpt4(parsed_elements, image_data)
+
+        # Combine results
+        elements = []
+        for i, el in enumerate(parsed_elements):
+            bbox = el.get("bbox", [0, 0, 0, 0])
+            x1, y1, x2, y2 = bbox
+            width = x2 - x1
+            height = y2 - y1
+
+            enriched = next((e for e in enriched_elements if e.get("id") == i), None)
+
+            if enriched:
+                element_type = enriched.get("type", el.get("type", "unknown"))
+                description = enriched.get("description", el.get("content", ""))
+                confidence = enriched.get("confidence", el.get("confidence", 0.8))
+            else:
+                element_type = el.get("type", "unknown")
+                description = el.get("content", "") or f"Detected {element_type}"
+                confidence = el.get("confidence", 0.8)
+
+            region = get_region_from_coords(x1, y1, width, height)
+
+            elements.append(UIElement(
+                type=element_type,
+                description=description,
+                confidence=confidence,
+                region=region,
+                bounds=BoundingBox(x=x1, y=y1, width=width, height=height)
+            ))
 
         return DetectionResult(
             elements=elements,
-            summary=result_json["summary"],
-            annotated_image=annotated_image
+            summary=summary,
+            annotated_image=annotated_img
         )
 
-    except json.JSONDecodeError as e:
-        print(f"JSON parse error: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to parse response as JSON: {str(e)}")
     except Exception as e:
         print(f"Error: {e}")
+        import traceback
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Error processing image: {str(e)}")
 
 @app.get("/health")
 async def health_check():
-    return {"status": "ok"}
+    return {"status": "ok", "models_loaded": omniparser_components["yolo_model"] is not None}
+
+@app.post("/preload")
+async def preload_models():
+    """Preload models to speed up first detection."""
+    try:
+        load_omniparser_models()
+        return {"status": "models loaded"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load models: {str(e)}")
 
 if __name__ == "__main__":
     import uvicorn
