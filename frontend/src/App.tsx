@@ -19,6 +19,7 @@ interface UIElement {
 interface DetectionResult {
   elements: UIElement[]
   summary: string
+  annotated_image?: string
 }
 
 interface Message {
@@ -249,13 +250,29 @@ function ResultDisplay({ result }: { result: DetectionResult }) {
   const [copied, setCopied] = useState(false)
 
   const copyJson = async () => {
-    await navigator.clipboard.writeText(JSON.stringify(result, null, 2))
+    // Create a copy without the annotated_image for cleaner JSON
+    const jsonToCopy = {
+      elements: result.elements,
+      summary: result.summary
+    }
+    await navigator.clipboard.writeText(JSON.stringify(jsonToCopy, null, 2))
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }
 
   return (
     <div className="p-4">
+      {/* Annotated Image with Bounding Boxes */}
+      {result.annotated_image && (
+        <div className="mb-4">
+          <img
+            src={result.annotated_image}
+            alt="Annotated screenshot with bounding boxes"
+            className="w-full rounded-lg border border-gray-700"
+          />
+        </div>
+      )}
+
       {/* Summary */}
       <p className="text-gray-300 mb-4">{result.summary}</p>
 
